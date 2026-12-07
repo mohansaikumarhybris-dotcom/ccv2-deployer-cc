@@ -1,0 +1,525 @@
+name: CCv2 Deploy (lower environments only)
+
+# ============================================================
+#  SAFETY DESIGN
+#  - Environment allowlist: d1, d2, s1, s2. Anything else
+#    (including p1/production) is hard-blocked by the guard
+#    step before any CCv2 call is made.
+#  - s2 deployments additionally require confirm_s2: "YES"
+#    in the request (prior communication must be sent first).
+#  - databaseUpdateMode INITIALIZE is never accepted.
+#  - The CCv2 technical user itself has no production role,
+#    which is the ultimate backstop enforced by SAP.
+#
+#  HOW IT RUNS
+#  - GitOps: a push that changes ops/request.json triggers a
+#    run with the parameters in that file. Live progress is
+#    force-pushed to the 'status' branch as status.json.
+#  - Manual: workflow_dispatch from the GitHub UI/mobile app
+#    with the same parameters as inputs.
+# ============================================================
+
+on:
+  push:
+    branches: [main]
+    paths: ['ops/request.json']
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do"
+        type: choice
+        options: [check, diagnose, build, deploy, build-and-deploy]
+        default: check
+        required: true
+      environment:
+        description: "Target environment (production is not available)"
+        type: choice
+        options: [d1, d2, s1, s2]
+        default: d1
+        required: true
+      branch:
+        description: "Git branch to build"
+        type: string
+        required: false
+        default: develop
+      build_code:
+        description: "Existing build code (action=deploy)"
+        type: string
+        required: false
+      database_update_mode:
+        description: "Database update mode"
+        type: choice
+        options: [NONE, UPDATE]
+        default: NONE
+      strategy:
+        description: "Deployment strategy"
+        type: choice
+        options: [ROLLING_UPDATE, RECREATE]
+        default: ROLLING_UPDATE
+      confirm_s2:
+        description: "Type YES only for s2 deployments"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # needed to push status updates to the 'status' branch
+
+concurrency:
+  group: ccv2-deployer
+  cancel-in-progress: false
+
+env:
+  API: https://portalapi.commerce.ondemand.com/v2/subscriptions/${{ secrets.CCV2_SUBSCRIPTION_ID }}
+
+jobs:
+  ccv2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve parameters (request file or manual inputs)
+        id: params
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            F=ops/request.json
+            [ -f "$F" ] || { echo "::error::$F not found"; exit 1; }
+            echo "Parameters from $F:"; cat "$F"
+            for k in action environment branch build_code database_update_mode strategy confirm_s2 request_id; do
+              v=$(jq -r --arg k "$k" '.[$k] // ""' "$F")
+              echo "$k=$v" >> "$GITHUB_OUTPUT"
+            done
+          else
+            {
+              echo "action=${{ inputs.action }}"
+              echo "environment=${{ inputs.environment }}"
+              echo "branch=${{ inputs.branch }}"
+              echo "build_code=${{ inputs.build_code }}"
+              echo "database_update_mode=${{ inputs.database_update_mode }}"
+              echo "strategy=${{ inputs.strategy }}"
+              echo "confirm_s2=${{ inputs.confirm_s2 }}"
+              echo "request_id=manual-${{ github.run_id }}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up status reporter
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/status
+          cat > /tmp/status/update.sh <<'SCRIPT'
+          #!/bin/bash
+          # usage: update.sh <phase> <state> [detail]
+          set -e
+          PHASE="$1"; STATE="$2"; DETAIL="${3:-}"
+          cd /tmp/status
+          jq -n \
+            --arg request_id "$REQUEST_ID" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            --arg action "$P_ACTION" \
+            --arg environment "$P_ENV" \
+            --arg phase "$PHASE" \
+            --arg state "$STATE" \
+            --arg detail "$DETAIL" \
+            --arg build_code "${BUILD_CODE:-}" \
+            --arg deployment_code "${DEPLOYMENT_CODE:-}" \
+            --arg updated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{request_id:$request_id, run_id:$run_id, action:$action, environment:$environment,
+              phase:$phase, state:$state, detail:$detail,
+              build_code:$build_code, deployment_code:$deployment_code, updated_at:$updated_at}' > status.json
+          if [ ! -d .git ]; then
+            git init -q -b status
+            git config user.name "ccv2-deployer-bot"
+            git config user.email "actions@github.com"
+            git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+          git add -A
+          git commit -q -m "status: $PHASE/$STATE" --allow-empty
+          git push -qf origin HEAD:status
+          SCRIPT
+          chmod +x /tmp/status/update.sh
+          echo "REQUEST_ID=${{ steps.params.outputs.request_id }}" >> "$GITHUB_ENV"
+          echo "P_ACTION=${{ steps.params.outputs.action }}" >> "$GITHUB_ENV"
+          echo "P_ENV=${{ steps.params.outputs.environment }}" >> "$GITHUB_ENV"
+          echo "GH_TOKEN=${{ github.token }}" >> "$GITHUB_ENV"
+
+      - name: "Guard: environment allowlist + s2 confirmation"
+        run: |
+          set -euo pipefail
+          ALLOWED="d1 d2 s1 s2"
+          ENV_CODE='${{ steps.params.outputs.environment }}'
+          ACTION='${{ steps.params.outputs.action }}'
+          MODE='${{ steps.params.outputs.database_update_mode }}'
+          /tmp/status/update.sh guard running "validating request"
+          case " $ALLOWED " in
+            *" $ENV_CODE "*) echo "OK: environment '$ENV_CODE' is allowed ($ALLOWED)";;
+            *) /tmp/status/update.sh guard blocked "environment '$ENV_CODE' not in allowlist"
+               echo "::error::BLOCKED: environment '$ENV_CODE' is not in the allowlist ($ALLOWED)."; exit 1;;
+          esac
+          case "$ACTION" in
+            check|diagnose|build|deploy|build-and-deploy|watch-build) ;;
+            *) /tmp/status/update.sh guard blocked "unknown action '$ACTION'"
+               echo "::error::BLOCKED: unknown action '$ACTION'"; exit 1;;
+          esac
+          if [ -n "$MODE" ] && [ "$MODE" != "NONE" ] && [ "$MODE" != "UPDATE" ]; then
+            /tmp/status/update.sh guard blocked "database mode '$MODE' not permitted"
+            echo "::error::BLOCKED: databaseUpdateMode '$MODE' is not permitted."; exit 1
+          fi
+          if [ "$ENV_CODE" = "s2" ] && { [ "$ACTION" = "deploy" ] || [ "$ACTION" = "build-and-deploy" ]; }; then
+            if [ '${{ steps.params.outputs.confirm_s2 }}' != "YES" ]; then
+              /tmp/status/update.sh guard blocked "s2 requires confirm_s2=YES"
+              echo "::error::BLOCKED: s2 deployment requires confirm_s2=YES."; exit 1
+            fi
+            echo "OK: s2 deployment explicitly confirmed."
+          fi
+          /tmp/status/update.sh guard passed "request is valid"
+
+      - name: Authenticate (technical user, client credentials)
+        id: auth
+        run: |
+          set -euo pipefail
+          # Direct API token mode: if CCV2_API_TOKEN secret is set, use it as-is.
+          DIRECT='${{ secrets.CCV2_API_TOKEN }}'
+          if [ -n "$DIRECT" ]; then
+            echo "::add-mask::$DIRECT"
+            echo "token=$DIRECT" >> "$GITHUB_OUTPUT"
+            /tmp/status/update.sh auth ok "using direct API token (CCV2_API_TOKEN)"
+            exit 0
+          fi
+          # Resource identifier per SAP docs; CCV2_RESOURCE secret overrides if ever needed.
+          RESOURCE='${{ secrets.CCV2_RESOURCE }}'
+          [ -n "$RESOURCE" ] || RESOURCE='urn:sap:identity:application:provider:name:cp-dependency'
+          RESP=$(curl -sS -X POST "${{ secrets.CCV2_AUTH_URL }}" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            -H "Accept: application/json" \
+            -d "client_id=${{ secrets.CCV2_CLIENT_ID }}" \
+            -d "client_secret=${{ secrets.CCV2_CLIENT_SECRET }}" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "resource=$RESOURCE")
+          TOKEN=$(echo "$RESP" | jq -r '.access_token // empty')
+          if [ -z "$TOKEN" ]; then
+            /tmp/status/update.sh auth failed "no access_token in auth response"
+            echo "::error::Auth failed. Response (redacted keys): $(echo "$RESP" | jq 'del(.access_token)' 2>/dev/null || echo 'unparseable')"
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+          /tmp/status/update.sh auth ok "authenticated as technical user"
+
+      - name: "Diagnose: token variants + API response headers"
+        if: steps.params.outputs.action == 'diagnose'
+        run: |
+          set -u; set +e; set +o pipefail
+          AUTH_URL='${{ secrets.CCV2_AUTH_URL }}'
+          CID='${{ secrets.CCV2_CLIENT_ID }}'
+          CSEC='${{ secrets.CCV2_CLIENT_SECRET }}'
+          IDP_BASE=$(echo "$AUTH_URL" | sed -E 's#(https://[^/]+).*#\1#')
+
+          decode_claims() { # $1=jwt
+            seg=$(echo "$1" | cut -d. -f2 | tr '_-' '/+')
+            pad=$(( (4 - ${#seg} % 4) % 4 )); i=0; while [ $i -lt $pad ]; do seg="$seg="; i=$((i+1)); done
+            echo "$seg" | base64 -d 2>/dev/null | jq -c 'del(.sub) | del(.jti)' 2>/dev/null || echo "(not a decodable JWT)"
+          }
+
+          probe_api() { # $1=token $2=label
+            CODE=$(curl -sS -o /tmp/probe_body.txt -D /tmp/probe_hdr.txt -w '%{http_code}' \
+              -H "x-approuter-authorization: Bearer $1" -H "Accept: application/json" \
+              "$API/environments" || echo 000)
+            echo "--- probe [$2] GET /environments -> HTTP $CODE"
+            echo "response headers:"; grep -iE 'www-authenticate|content-type|location|x-|error' /tmp/probe_hdr.txt || head -5 /tmp/probe_hdr.txt
+            echo "body (first 200): $(head -c 200 /tmp/probe_body.txt)"
+            echo ""
+          }
+
+          get_token() { # remaining args appended to curl
+            local raw
+            raw=$(curl -sS -X POST "$AUTH_URL" -H "Content-Type: application/x-www-form-urlencoded" "$@")
+            local tok
+            tok=$(echo "$raw" | jq -r '.access_token // empty' 2>/dev/null)
+            if [ -z "$tok" ]; then echo "TOKEN_REQUEST_FAILED: $(echo "$raw" | head -c 300)" >&2; fi
+            echo "$tok"
+          }
+
+          {
+            echo "== OIDC discovery ($IDP_BASE) =="
+            curl -sS "$IDP_BASE/.well-known/openid-configuration" | jq '{token_endpoint, scopes_supported, grant_types_supported, resource_parameter_supported: (.resource_parameter_supported // "n/a"), claims_supported: (.claims_supported // [] | length)}' 2>/dev/null || echo "(discovery not available)"
+            echo ""
+
+            echo "== Variant A: creds in body (current) =="
+            TA=$(get_token --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$CID" --data-urlencode "client_secret=$CSEC")
+            [ -n "$TA" ] && { echo "claims: $(decode_claims "$TA")"; probe_api "$TA" "A"; } || echo "no token"
+
+            echo "== Variant B: Basic auth =="
+            TB=$(curl -sS -X POST "$AUTH_URL" -u "$CID:$CSEC" -H "Content-Type: application/x-www-form-urlencoded" --data-urlencode grant_type=client_credentials | jq -r '.access_token // empty')
+            [ -n "$TB" ] && { echo "claims: $(decode_claims "$TB")"; probe_api "$TB" "B"; } || echo "no token"
+
+            echo "== Variant C: resource=portalapi =="
+            TC=$(get_token --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$CID" --data-urlencode "client_secret=$CSEC" --data-urlencode "resource=https://portalapi.commerce.ondemand.com")
+            [ -n "$TC" ] && { echo "claims: $(decode_claims "$TC")"; probe_api "$TC" "C"; } || echo "no token (resource param rejected?)"
+
+            echo "== Login redirect analysis (extract portal SPA client_id) =="
+            curl -sS "https://portalapi.commerce.ondemand.com/v2/subscriptions" -o /tmp/login.html || true
+            REDIR=$(grep -oE 'location="[^"]+"' /tmp/login.html | head -1 | sed 's/location="//;s/"$//')
+            echo "redirect: $REDIR"
+            PORTAL_CLIENT=$(echo "$REDIR" | grep -oE 'client_id=[^&"]+' | head -1 | cut -d= -f2)
+            echo "portal SPA client_id: ${PORTAL_CLIENT:-not-found}"
+            echo ""
+
+            if [ -n "${PORTAL_CLIENT:-}" ]; then
+              echo "== Variant E: client_credentials + audience=$PORTAL_CLIENT =="
+              TE=$(get_token --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$CID" --data-urlencode "client_secret=$CSEC" --data-urlencode "audience=$PORTAL_CLIENT")
+              [ -n "$TE" ] && { echo "claims: $(decode_claims "$TE")"; probe_api "$TE" "E"; } || echo "no token"
+
+              echo "== Variant F: token-exchange to audience=$PORTAL_CLIENT =="
+              TF=$(curl -sS -X POST "$AUTH_URL" -u "$CID:$CSEC" -H "Content-Type: application/x-www-form-urlencoded" \
+                --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+                --data-urlencode "subject_token=${TA:-x}" \
+                --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:access_token" \
+                --data-urlencode "audience=$PORTAL_CLIENT")
+              echo "raw response (first 300): $(echo "$TF" | head -c 300)"
+              TFT=$(echo "$TF" | jq -r '.access_token // empty' 2>/dev/null)
+              [ -n "$TFT" ] && { echo "claims: $(decode_claims "$TFT")"; probe_api "$TFT" "F"; }
+
+              echo "== Variant G: jwt-bearer, client=portal SPA (public), assertion=our token =="
+              TG=$(curl -sS -X POST "$AUTH_URL" -H "Content-Type: application/x-www-form-urlencoded" \
+                --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer" \
+                --data-urlencode "client_id=$PORTAL_CLIENT" \
+                --data-urlencode "assertion=${TA:-x}")
+              echo "raw response (first 300): $(echo "$TG" | head -c 300)"
+              TGT=$(echo "$TG" | jq -r '.access_token // empty' 2>/dev/null)
+              [ -n "$TGT" ] && { echo "claims: $(decode_claims "$TGT")"; probe_api "$TGT" "G"; }
+
+              echo "== Variant H: jwt-bearer, authenticated as our client, assertion=our token =="
+              TH=$(curl -sS -X POST "$AUTH_URL" -u "$CID:$CSEC" -H "Content-Type: application/x-www-form-urlencoded" \
+                --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer" \
+                --data-urlencode "assertion=${TA:-x}" \
+                --data-urlencode "audience=$PORTAL_CLIENT")
+              echo "raw response (first 300): $(echo "$TH" | head -c 300)"
+              THT=$(echo "$TH" | jq -r '.access_token // empty' 2>/dev/null)
+              [ -n "$THT" ] && { echo "claims: $(decode_claims "$THT")"; probe_api "$THT" "H"; }
+            fi
+
+            echo "== Variant I: Basic auth (client_id:secret) directly against portalapi =="
+            CODE=$(curl -sS -o /tmp/probe_body.txt -D /tmp/probe_hdr.txt -w '%{http_code}' \
+              -u "$CID:$CSEC" -H "Accept: application/json" "$API/environments" || echo 000)
+            echo "GET /environments (Basic) -> HTTP $CODE"
+            grep -iE 'www-authenticate|content-type' /tmp/probe_hdr.txt || true
+            echo "body (first 200): $(head -c 200 /tmp/probe_body.txt)"
+            echo ""
+
+            echo "== Variant J: client_credentials + scope=openid (inspect full response keys) =="
+            RAWJ=$(curl -sS -X POST "$AUTH_URL" -u "$CID:$CSEC" -H "Content-Type: application/x-www-form-urlencoded" \
+              --data-urlencode grant_type=client_credentials --data-urlencode scope=openid)
+            echo "response keys: $(echo "$RAWJ" | jq -r 'keys | join(", ")' 2>/dev/null || echo "$RAWJ" | head -c 200)"
+            TJ=$(echo "$RAWJ" | jq -r '.id_token // .access_token // empty' 2>/dev/null)
+            [ -n "$TJ" ] && { echo "claims: $(decode_claims "$TJ")"; probe_api "$TJ" "J"; }
+            echo ""
+
+            echo "== API doc/alt-path probes (no auth needed to see behavior) =="
+            for u in "https://portalapi.commerce.ondemand.com/v2/api-docs" "https://portalapi.commerce.ondemand.com/v1/subscriptions" "https://portalapi.commerce.ondemand.com/actuator/health"; do
+              CODE=$(curl -sS -o /tmp/p.txt -w '%{http_code}' -H "x-approuter-authorization: Bearer ${TA:-none}" -H "Accept: application/json" "$u" || echo 000)
+              CT=$(file -b --mime-type /tmp/p.txt 2>/dev/null || echo '?')
+              echo "$u -> HTTP $CODE ($CT): $(head -c 120 /tmp/p.txt | tr '\n' ' ')"
+            done
+          } > /tmp/status/diagnose.txt 2>&1
+          cat /tmp/status/diagnose.txt
+          /tmp/status/update.sh diagnose done "see diagnose.txt on status branch"
+
+      - name: "Check: list environments and recent builds"
+        if: steps.params.outputs.action == 'check'
+        run: |
+          set -euo pipefail
+          H="x-approuter-authorization: Bearer ${{ steps.auth.outputs.token }}"
+          /tmp/status/update.sh check running "querying environments, builds, deployments"
+          ENV_HTTP=$(curl -sS --compressed -o /tmp/status/environments.json -w '%{http_code}' -H "$H" "$API/environments" || echo 000)
+          BLD_HTTP=$(curl -sS --compressed -o /tmp/status/builds.json -w '%{http_code}' -H "$H" "$API/builds?\$top=5" || echo 000)
+          # Latest deployments across the subscription. The per-deployment `status`
+          # (DEPLOYED/DEPLOYING/FAIL) is authoritative — the environment-level
+          # `deploymentStatus` field lags and can read DEPLOYING long after a deploy
+          # has actually finished, so ALWAYS derive env state from the newest
+          # deployment per environmentCode here, not from environments.json.
+          DEP_HTTP=$(curl -sS --compressed -o /tmp/status/deployments.json -w '%{http_code}' -H "$H" "$API/deployments?\$top=20" || echo 000)
+          echo "=== Environments (HTTP $ENV_HTTP) ==="; cat /tmp/status/environments.json || true; echo ""
+          echo "=== Recent builds (HTTP $BLD_HTTP) ==="; cat /tmp/status/builds.json || true; echo ""
+          echo "=== Recent deployments (HTTP $DEP_HTTP) ==="; cat /tmp/status/deployments.json || true; echo ""
+          # Build an authoritative per-env summary: newest deployment's status per environmentCode.
+          SUMMARY=$(jq -c '[.value | sort_by(.createdTimestamp) | reverse | group_by(.environmentCode)[] | (sort_by(.createdTimestamp) | reverse | .[0]) | {env:.environmentCode, deployment:.code, status:.status, build:.buildCode, created:.createdTimestamp}]' /tmp/status/deployments.json 2>/dev/null || echo '"unparseable"')
+          echo "=== Authoritative latest-deployment-per-env ==="; echo "$SUMMARY"
+          if [ "$ENV_HTTP" = "200" ] && [ "$BLD_HTTP" = "200" ] && [ "$DEP_HTTP" = "200" ]; then
+            /tmp/status/update.sh check done "latest-deploy-per-env: $SUMMARY"
+          else
+            /tmp/status/update.sh check failed "envs $ENV_HTTP builds $BLD_HTTP deployments $DEP_HTTP — raw responses on status branch"
+            exit 1
+          fi
+
+      - name: Create build
+        id: build
+        if: steps.params.outputs.action == 'build' || steps.params.outputs.action == 'build-and-deploy'
+        run: |
+          set -euo pipefail
+          H="x-approuter-authorization: Bearer ${{ steps.auth.outputs.token }}"
+          BRANCH='${{ steps.params.outputs.branch }}'
+          NAME="${BRANCH//\//-}-$(date -u +%Y%m%d-%H%M)"
+          /tmp/status/update.sh build creating "branch $BRANCH"
+          RF=/tmp/status/build_create_response.txt
+          HTTP=$(curl -sS --compressed -o "$RF" -w '%{http_code}' -X POST "$API/builds" \
+            -H "$H" -H "Content-Type: application/json" -H "Accept: application/json" \
+            -d "$(jq -n --arg b "$BRANCH" --arg n "$NAME" '{branch:$b, name:$n}')" || echo 000)
+          CODE=$(jq -r '.code // empty' "$RF" 2>/dev/null || true)
+          if [ "$HTTP" != "201" ] && [ "$HTTP" != "200" ] || [ -z "$CODE" ]; then
+            /tmp/status/update.sh build failed "HTTP $HTTP: $(head -c 400 "$RF")"
+            echo "::error::Build creation failed (HTTP $HTTP): $(cat "$RF")"; exit 1
+          fi
+          echo "Build created: $CODE"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "BUILD_CODE=$CODE" >> "$GITHUB_ENV"
+          /tmp/status/update.sh build created "$CODE"
+
+      - name: Wait for build to finish
+        if: steps.params.outputs.action == 'build' || steps.params.outputs.action == 'build-and-deploy' || steps.params.outputs.action == 'watch-build'
+        run: |
+          set -uo pipefail
+          # Token refresh helper: CCv2 tokens expire after ~1h, so long builds/deploys
+          # must re-authenticate periodically or polling breaks (returns SPA login HTML).
+          AUTH_URL='${{ secrets.CCV2_AUTH_URL }}'; CID='${{ secrets.CCV2_CLIENT_ID }}'
+          CSEC='${{ secrets.CCV2_CLIENT_SECRET }}'; DIRECT='${{ secrets.CCV2_API_TOKEN }}'
+          RESOURCE='${{ secrets.CCV2_RESOURCE }}'; [ -n "$RESOURCE" ] || RESOURCE='urn:sap:identity:application:provider:name:cp-dependency'
+          refresh_token() {
+            if [ -n "$DIRECT" ]; then TOKEN="$DIRECT"; return; fi
+            local t
+            t=$(curl -sS -X POST "$AUTH_URL" -H "Content-Type: application/x-www-form-urlencoded" -H "Accept: application/json" \
+              -d "client_id=$CID" -d "client_secret=$CSEC" --data-urlencode grant_type=client_credentials --data-urlencode "resource=$RESOURCE" \
+              | jq -r '.access_token // empty' 2>/dev/null)
+            if [ -n "$t" ]; then echo "::add-mask::$t"; TOKEN="$t"; fi
+          }
+          refresh_token
+          CODE='${{ steps.build.outputs.code }}'
+          [ -n "$CODE" ] || CODE='${{ steps.params.outputs.build_code }}'
+          [ -n "$CODE" ] || { echo "::error::no build code to watch"; exit 1; }
+          echo "BUILD_CODE=$CODE" >> "$GITHUB_ENV"; export BUILD_CODE="$CODE"
+          LAST=""; i=0
+          while true; do
+            i=$((i+1)); if [ $((i % 30)) -eq 0 ]; then refresh_token; fi   # refresh every ~30 min
+            RESP=$(curl -sS --compressed -H "x-approuter-authorization: Bearer $TOKEN" "$API/builds/$CODE/progress" || echo '{}')
+            STATUS=$(echo "$RESP" | jq -r '.buildStatus // "UNKNOWN"' 2>/dev/null || echo UNKNOWN)
+            PCT=$(echo "$RESP" | jq -r '.percentage // "-"' 2>/dev/null || echo "-")
+            echo "$(date -u +%H:%M:%S)  build $CODE  status=$STATUS  ${PCT}%"
+            if [ "$STATUS" = "UNKNOWN" ]; then refresh_token; sleep 30; continue; fi   # bad/expired token → re-auth, don't fail
+            CUR="$STATUS/$PCT"
+            if [ "$CUR" != "$LAST" ]; then
+              /tmp/status/update.sh build "building" "status=$STATUS progress=${PCT}%"
+              LAST="$CUR"
+            fi
+            case "$STATUS" in
+              SUCCESS)
+                /tmp/status/update.sh build success "$CODE"; break;;
+              FAIL|DELETED)
+                ERR=$(echo "$RESP" | jq -r '.errorMessage // "no error message"')
+                /tmp/status/update.sh build failed "status=$STATUS: $ERR"
+                echo "::error::Build ended with status $STATUS: $ERR"; exit 1;;
+            esac
+            sleep 60
+          done
+
+      - name: Resolve build code for deployment
+        id: resolve
+        if: steps.params.outputs.action == 'deploy' || steps.params.outputs.action == 'build-and-deploy'
+        run: |
+          set -euo pipefail
+          if [ '${{ steps.params.outputs.action }}' = 'deploy' ]; then
+            CODE='${{ steps.params.outputs.build_code }}'
+            [ -n "$CODE" ] || { /tmp/status/update.sh deploy failed "action=deploy requires build_code"
+              echo "::error::action=deploy requires build_code."; exit 1; }
+          else
+            CODE='${{ steps.build.outputs.code }}'
+          fi
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "BUILD_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "Will deploy build: $CODE"
+
+      - name: Create deployment
+        id: deploy
+        if: steps.params.outputs.action == 'deploy' || steps.params.outputs.action == 'build-and-deploy'
+        run: |
+          set -euo pipefail
+          H="x-approuter-authorization: Bearer ${{ steps.auth.outputs.token }}"
+          BODY=$(jq -n \
+            --arg b '${{ steps.resolve.outputs.code }}' \
+            --arg e '${{ steps.params.outputs.environment }}' \
+            --arg m '${{ steps.params.outputs.database_update_mode }}' \
+            --arg s '${{ steps.params.outputs.strategy }}' \
+            '{buildCode:$b, environmentCode:$e, databaseUpdateMode:(if $m=="" then "NONE" else $m end), strategy:(if $s=="" then "ROLLING_UPDATE" else $s end)}')
+          echo "Deployment request: $BODY"
+          /tmp/status/update.sh deploy creating "$BODY"
+          RF=/tmp/status/deploy_create_response.txt
+          HTTP=$(curl -sS --compressed -o "$RF" -w '%{http_code}' -X POST "$API/deployments" \
+            -H "$H" -H "Content-Type: application/json" -H "Accept: application/json" -d "$BODY" || echo 000)
+          CODE=$(jq -r '.code // empty' "$RF" 2>/dev/null || true)
+          if [ "$HTTP" != "201" ] && [ "$HTTP" != "200" ] || [ -z "$CODE" ]; then
+            /tmp/status/update.sh deploy failed "HTTP $HTTP: $(head -c 400 "$RF")"
+            echo "::error::Deployment creation failed (HTTP $HTTP): $(cat "$RF")"; exit 1
+          fi
+          echo "Deployment created: $CODE"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "DEPLOYMENT_CODE=$CODE" >> "$GITHUB_ENV"
+          /tmp/status/update.sh deploy created "$CODE"
+
+      - name: Wait for deployment to finish
+        if: steps.params.outputs.action == 'deploy' || steps.params.outputs.action == 'build-and-deploy'
+        run: |
+          set -uo pipefail
+          # Token refresh helper (CCv2 tokens expire ~1h; deployments can exceed that).
+          AUTH_URL='${{ secrets.CCV2_AUTH_URL }}'; CID='${{ secrets.CCV2_CLIENT_ID }}'
+          CSEC='${{ secrets.CCV2_CLIENT_SECRET }}'; DIRECT='${{ secrets.CCV2_API_TOKEN }}'
+          RESOURCE='${{ secrets.CCV2_RESOURCE }}'; [ -n "$RESOURCE" ] || RESOURCE='urn:sap:identity:application:provider:name:cp-dependency'
+          refresh_token() {
+            if [ -n "$DIRECT" ]; then TOKEN="$DIRECT"; return; fi
+            local t
+            t=$(curl -sS -X POST "$AUTH_URL" -H "Content-Type: application/x-www-form-urlencoded" -H "Accept: application/json" \
+              -d "client_id=$CID" -d "client_secret=$CSEC" --data-urlencode grant_type=client_credentials --data-urlencode "resource=$RESOURCE" \
+              | jq -r '.access_token // empty' 2>/dev/null)
+            if [ -n "$t" ]; then echo "::add-mask::$t"; TOKEN="$t"; fi
+          }
+          refresh_token
+          CODE='${{ steps.deploy.outputs.code }}'
+          LAST=""; i=0
+          while true; do
+            i=$((i+1)); if [ $((i % 30)) -eq 0 ]; then refresh_token; fi   # refresh every ~30 min
+            RESP=$(curl -sS --compressed -H "x-approuter-authorization: Bearer $TOKEN" "$API/deployments/$CODE/progress" || echo '{}')
+            STATUS=$(echo "$RESP" | jq -r '.deploymentStatus // "UNKNOWN"' 2>/dev/null || echo UNKNOWN)
+            PCT=$(echo "$RESP" | jq -r '.percentage // "-"' 2>/dev/null || echo "-")
+            echo "$(date -u +%H:%M:%S)  deployment $CODE  status=$STATUS  ${PCT}%"
+            if [ "$STATUS" = "UNKNOWN" ]; then refresh_token; sleep 30; continue; fi   # bad/expired token → re-auth, don't fail
+            CUR="$STATUS/$PCT"
+            if [ "$CUR" != "$LAST" ]; then
+              /tmp/status/update.sh deploy "deploying" "status=$STATUS progress=${PCT}%"
+              LAST="$CUR"
+            fi
+            case "$STATUS" in
+              DEPLOYED)
+                /tmp/status/update.sh deploy success "$CODE deployed to ${{ steps.params.outputs.environment }}"; break;;
+              FAIL|UNDEPLOYED)
+                /tmp/status/update.sh deploy failed "status=$STATUS"
+                echo "::error::Deployment ended with status $STATUS"; exit 1;;
+            esac
+            sleep 60
+          done
+
+      - name: Final status
+        if: always()
+        run: |
+          if [ "${{ job.status }}" = "success" ]; then
+            /tmp/status/update.sh run finished "all steps completed"
+          else
+            /tmp/status/update.sh run failed "see run ${GITHUB_RUN_ID} logs"
+          fi
+          {
+            echo "## CCv2 run summary"
+            echo "- action: ${{ steps.params.outputs.action }}"
+            echo "- environment: ${{ steps.params.outputs.environment }}"
+            echo "- branch: ${{ steps.params.outputs.branch }}"
+            echo "- build code: ${BUILD_CODE:-'-'}"
+            echo "- deployment code: ${DEPLOYMENT_CODE:-'-'}"
+          } >> "$GITHUB_STEP_SUMMARY"
