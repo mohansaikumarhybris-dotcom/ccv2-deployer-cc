@@ -1,8 +1,8 @@
 {
-  "request_id": "dep-s1-20261210-114826",
+  "request_id": "dep-s1-20261210-120551",
   "action": "deploy",
   "environment": "s1",
   "build_code": "20261210.2",
   "database_update_mode": "UPDATE",
-  "strategy": "ROLLING_UPDATE"
+  "strategy": "RECREATE"
 }
