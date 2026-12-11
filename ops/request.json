@@ -1,5 +1,8 @@
 {
-  "request_id": "check-20261211-110656",
-  "action": "check",
-  "environment": "s1"
+  "request_id": "bd-s1-20261211-110846",
+  "action": "build-and-deploy",
+  "environment": "s1",
+  "branch": "spartacus",
+  "database_update_mode": "NONE",
+  "strategy": "ROLLING_UPDATE"
 }
