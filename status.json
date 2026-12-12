@@ -3,10 +3,10 @@
   "run_id": "48918407906",
   "action": "build-and-deploy",
   "environment": "s2",
-  "phase": "guard",
-  "state": "passed",
-  "detail": "request is valid",
+  "phase": "auth",
+  "state": "ok",
+  "detail": "authenticated as technical user",
   "build_code": "",
   "deployment_code": "",
-  "updated_at": "2026-12-12T02:19:06Z"
+  "updated_at": "2026-12-12T02:19:08Z"
 }
