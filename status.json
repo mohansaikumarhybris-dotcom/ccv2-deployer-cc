@@ -3,10 +3,10 @@
   "run_id": "48918407906",
   "action": "build-and-deploy",
   "environment": "s2",
-  "phase": "deploy",
-  "state": "success",
-  "detail": "1976982 deployed to s2",
+  "phase": "run",
+  "state": "finished",
+  "detail": "all steps completed",
   "build_code": "20261212.1",
   "deployment_code": "1976982",
-  "updated_at": "2026-12-12T03:00:36Z"
+  "updated_at": "2026-12-12T03:00:37Z"
 }
