@@ -3,10 +3,10 @@
   "run_id": "48918407906",
   "action": "build-and-deploy",
   "environment": "s2",
-  "phase": "build",
-  "state": "success",
-  "detail": "20261212.1",
+  "phase": "deploy",
+  "state": "creating",
+  "detail": "{\n  \"buildCode\": \"20261212.1\",\n  \"environmentCode\": \"s2\",\n  \"databaseUpdateMode\": \"NONE\",\n  \"strategy\": \"ROLLING_UPDATE\"\n}",
   "build_code": "20261212.1",
   "deployment_code": "",
-  "updated_at": "2026-12-12T02:43:42Z"
+  "updated_at": "2026-12-12T02:43:43Z"
 }
