@@ -4,9 +4,9 @@
   "action": "build-and-deploy",
   "environment": "s2",
   "phase": "deploy",
-  "state": "created",
-  "detail": "1976982",
+  "state": "deploying",
+  "detail": "status=DEPLOYING progress=0%",
   "build_code": "20261212.1",
-  "deployment_code": "",
-  "updated_at": "2026-12-12T02:43:47Z"
+  "deployment_code": "1976982",
+  "updated_at": "2026-12-12T02:43:50Z"
 }
