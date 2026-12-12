@@ -1,8 +1,9 @@
 {
-  "request_id": "bd-s1-20261211-170701",
+  "request_id": "bd-s2-20261212-074857",
   "action": "build-and-deploy",
-  "environment": "s1",
-  "branch": "spartacus",
+  "environment": "s2",
+  "branch": "bau/2026/S09",
   "database_update_mode": "NONE",
-  "strategy": "ROLLING_UPDATE"
+  "strategy": "ROLLING_UPDATE",
+  "confirm_s2": "YES"
 }
