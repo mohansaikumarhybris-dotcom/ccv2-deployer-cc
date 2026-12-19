@@ -5,8 +5,8 @@
   "environment": "s2",
   "phase": "deploy",
   "state": "deploying",
-  "detail": "status=DEPLOYING progress=0%",
+  "detail": "status=DEPLOYING progress=66%",
   "build_code": "20261219.2",
   "deployment_code": "2011937",
-  "updated_at": "2026-12-19T16:26:47Z"
+  "updated_at": "2026-12-19T16:30:57Z"
 }
