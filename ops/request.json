@@ -1,8 +1,8 @@
 {
-  "request_id": "bd-s2-20261224-174022",
+  "request_id": "bd-s2-20261224-185446",
   "action": "build-and-deploy",
   "environment": "s2",
-  "branch": "bau/2026/S09",
+  "branch": "bau/2026/S09-REQ485-US01",
   "database_update_mode": "NONE",
   "strategy": "ROLLING_UPDATE",
   "confirm_s2": "YES"
