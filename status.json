@@ -5,8 +5,8 @@
   "environment": "s1",
   "phase": "deploy",
   "state": "deploying",
-  "detail": "status=DEPLOYING progress=84%",
+  "detail": "status=DEPLOYED progress=90%",
   "build_code": "20270101.3",
   "deployment_code": "2037933",
-  "updated_at": "2027-01-01T15:51:54Z"
+  "updated_at": "2027-01-01T15:52:58Z"
 }
