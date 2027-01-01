@@ -4,9 +4,9 @@
   "action": "build-and-deploy",
   "environment": "s1",
   "phase": "deploy",
-  "state": "creating",
-  "detail": "{\n  \"buildCode\": \"20270101.3\",\n  \"environmentCode\": \"s1\",\n  \"databaseUpdateMode\": \"NONE\",\n  \"strategy\": \"ROLLING_UPDATE\"\n}",
+  "state": "created",
+  "detail": "2037933",
   "build_code": "20270101.3",
   "deployment_code": "",
-  "updated_at": "2027-01-01T15:40:14Z"
+  "updated_at": "2027-01-01T15:40:18Z"
 }
