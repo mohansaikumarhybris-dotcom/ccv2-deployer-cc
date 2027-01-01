@@ -1,0 +1,12 @@
+{
+  "request_id": "bd-s1-20270101-204257",
+  "run_id": "53156986750",
+  "action": "build-and-deploy",
+  "environment": "s1",
+  "phase": "guard",
+  "state": "running",
+  "detail": "validating request",
+  "build_code": "",
+  "deployment_code": "",
+  "updated_at": "2027-01-01T15:13:07Z"
+}
